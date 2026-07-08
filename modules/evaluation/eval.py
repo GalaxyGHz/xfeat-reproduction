@@ -91,6 +91,58 @@ def relative_pose_error(T_0to1, R, t, ignore_gt_t_thr=0.0):
 
     return t_err, R_err
 
+def bootstrap_stat(values, stat_fn, num_bootstrap=1000, seed=42):
+    values = np.asarray(values)
+    n = len(values)
+    estimate = float(stat_fn(values)) if n > 0 else np.nan
+
+    if n <= 1 or num_bootstrap <= 1:
+        return estimate, 0.0
+
+    rng = np.random.default_rng(seed)
+    boot_stats = np.empty(num_bootstrap, dtype=float)
+    for i in range(num_bootstrap):
+        sample = values[rng.integers(0, n, size=n)]
+        boot_stats[i] = float(stat_fn(sample))
+
+    se = float(np.std(boot_stats, ddof=1))
+    return estimate, se
+
+def bootstrap_auc(errors, thresholds=(5, 10, 20), num_bootstrap=1000, seed=42):
+    def auc_only(sample_errors):
+        sample_errors = np.asarray(sample_errors)
+        errors_sorted = [0] + sorted(list(sample_errors))
+        recall = list(np.linspace(0, 1, len(errors_sorted)))
+        results = {}
+        for thr in thresholds:
+            last_index = np.searchsorted(errors_sorted, thr)
+            y = recall[:last_index] + [recall[last_index - 1]] if last_index > 0 else [0, 0]
+            x = errors_sorted[:last_index] + [thr] if last_index > 0 else [0, thr]
+            results[f'auc@{thr}'] = np.trapezoid(y, x) / thr
+        return results
+
+    errors = np.asarray(errors)
+    full_results = auc_only(errors)
+    if len(errors) <= 1 or num_bootstrap <= 1:
+        for thr in thresholds:
+            full_results[f'auc@{thr}_se'] = 0.0
+        return full_results
+
+    rng = np.random.default_rng(seed)
+    boot_results = {thr: np.empty(num_bootstrap, dtype=float) for thr in thresholds}
+    n = len(errors)
+
+    for i in range(num_bootstrap):
+        sample = errors[rng.integers(0, n, size=n)]
+        sample_results = auc_only(sample)
+        for thr in thresholds:
+            boot_results[thr][i] = sample_results[f'auc@{thr}']
+
+    for thr in thresholds:
+        full_results[f'auc@{thr}_se'] = float(np.std(boot_results[thr], ddof=1))
+
+    return full_results
+
 def compute_pose_error(pair, ransac_thr=2.5):
     def to_numpy(x):
         if torch.is_tensor(x):
@@ -111,38 +163,7 @@ def compute_pose_error(pair, ransac_thr=2.5):
     else:
         return {'R_err': np.inf, 't_err': np.inf, 'inliers': []}
 
-def error_auc(errors, thresholds=[5, 10, 20]):
-    """Compute AUC with standard error estimation.
-    
-    SE is computed using the variance of binary indicators (error <= threshold)
-    for each threshold, then propagated through the integration.
-    """
-    n = len(errors)
-    errors_sorted = [0] + sorted(list(errors))
-    recall = list(np.linspace(0, 1, len(errors_sorted)))
-    aucs = []
-    ses = []
-    
-    for thr in thresholds:
-        last_index = np.searchsorted(errors_sorted, thr)
-        y = recall[:last_index] + [recall[last_index-1]] if last_index > 0 else [0, 0]
-        x = errors_sorted[:last_index] + [thr] if last_index > 0 else [0, thr]
-        auc = np.trapezoid(y, x) / thr
-        aucs.append(auc)
-        
-        # Compute SE: treat AUC as proportion of samples below threshold, weighted by error
-        # Simplified approach: SE based on success rate variance
-        success_rate = np.mean(errors <= thr)
-        se = np.sqrt(success_rate * (1 - success_rate) / n) if n > 0 else 0.0
-        ses.append(se)
-    
-    results = {}
-    for t, auc, se in zip(thresholds, aucs, ses):
-        results[f'auc@{t}'] = auc
-        results[f'auc@{t}_se'] = se
-    return results
-
-def compute_metrics(pairs, dataset):
+def compute_metrics(pairs, dataset, bootstrap_samples=1000, seed=42):
     print(f"\nEvaluating on {len(pairs)} pairs")
     print("-" * 50)
     n = len(pairs)
@@ -150,10 +171,9 @@ def compute_metrics(pairs, dataset):
     errors = np.array(errors)
     
     if dataset == 'megadepth1500':
-        auc_results = error_auc(errors, [5, 10, 20])
-        
-        acc10 = float((errors <= 10).mean())
-        acc10_se = float(np.sqrt(acc10 * (1 - acc10) / n))
+        auc_results = bootstrap_auc(errors, [5, 10, 20], num_bootstrap=bootstrap_samples, seed=seed)
+
+        acc10, acc10_se = bootstrap_stat(errors <= 10, np.mean, num_bootstrap=bootstrap_samples, seed=seed)
         
         inlier_ratios = []
         inlier_counts = []
@@ -166,11 +186,9 @@ def compute_metrics(pairs, dataset):
             inlier_ratios.append(n_inliers / n_matches if n_matches > 0 else 0)
             match_counts.append(n_matches)
         
-        mir = float(np.mean(inlier_ratios))
-        mir_se = float(np.std(inlier_ratios, ddof=1) / np.sqrt(n))
+        mir, mir_se = bootstrap_stat(inlier_ratios, np.mean, num_bootstrap=bootstrap_samples, seed=seed)
         
-        mean_inliers = float(np.mean(inlier_counts))
-        mean_inliers_se = float(np.std(inlier_counts, ddof=1) / np.sqrt(n))
+        mean_inliers, mean_inliers_se = bootstrap_stat(inlier_counts, np.mean, num_bootstrap=bootstrap_samples, seed=seed)
         
         mean_matches = float(np.mean(match_counts))
         
@@ -193,7 +211,7 @@ def compute_metrics(pairs, dataset):
         print(f"Mean #Inliers: {mean_inliers:.2f} ± {mean_inliers_se:.2f}")
         
     elif dataset == 'scannet1500':
-        auc_results = error_auc(errors, [5, 10, 20])
+        auc_results = bootstrap_auc(errors, [5, 10, 20], num_bootstrap=bootstrap_samples, seed=seed)
         metrics = dict(auc_results)
         
         print("\nAUC Metrics (with SE):")
@@ -302,7 +320,7 @@ def main():
     print(f"\nEvaluating (RANSAC threshold: {args.ransac_thr}px, workers: {args.num_workers})")
     with torch.no_grad():
         pairs = evaluate_dataset(matcher_fn, dataset, args.ransac_thr, num_workers=args.num_workers, seed=args.seed)
-    compute_metrics(pairs, args.dataset)
+    compute_metrics(pairs, args.dataset, bootstrap_samples=1000, seed=args.seed)
     
     # Save predictions to CSV
     csv_file = os.path.join(args.output_dir, f"{args.dataset}_{args.matcher}_predictions.csv")
@@ -313,10 +331,9 @@ def main():
     n = len(pairs)
     
     if args.dataset == 'megadepth1500':
-        auc_results = error_auc(errors, [5, 10, 20])
-        
-        acc10 = float((errors <= 10).mean())
-        acc10_se = float(np.sqrt(acc10 * (1 - acc10) / n))
+        auc_results = bootstrap_auc(errors, [5, 10, 20], num_bootstrap=1000, seed=args.seed)
+
+        acc10, acc10_se = bootstrap_stat(errors <= 10, np.mean, num_bootstrap=1000, seed=args.seed)
         
         inlier_ratios = []
         inlier_counts = []
@@ -327,11 +344,9 @@ def main():
             inlier_counts.append(n_inliers)
             inlier_ratios.append(n_inliers / n_matches if n_matches > 0 else 0)
         
-        mir = float(np.mean(inlier_ratios))
-        mir_se = float(np.std(inlier_ratios, ddof=1) / np.sqrt(n))
+        mir, mir_se = bootstrap_stat(inlier_ratios, np.mean, num_bootstrap=1000, seed=args.seed)
         
-        mean_inliers = float(np.mean(inlier_counts))
-        mean_inliers_se = float(np.std(inlier_counts, ddof=1) / np.sqrt(n))
+        mean_inliers, mean_inliers_se = bootstrap_stat(inlier_counts, np.mean, num_bootstrap=1000, seed=args.seed)
         
         metrics = dict(auc_results)
         metrics['Acc@10'] = acc10
@@ -342,7 +357,7 @@ def main():
         metrics['mean_inliers_se'] = mean_inliers_se
         
     elif args.dataset == 'scannet1500':
-        metrics = error_auc(errors, [5, 10, 20])
+        metrics = bootstrap_auc(errors, [5, 10, 20], num_bootstrap=1000, seed=args.seed)
     with open(output_file, 'w') as f:
         json.dump({
             'dataset': args.dataset,
