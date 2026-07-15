@@ -73,7 +73,12 @@ class Trainer():
                        save_ckpt_every = 500):
 
         self.dev = torch.device ('cuda' if torch.cuda.is_available() else 'cpu')
-        self.net = XFeatModel(ablation_type=exp_name).to(self.dev)
+        if exp_name != "loss":
+            self.net = XFeatModel(ablation_type=exp_name).to(self.dev)
+            self.og_loss = False
+        else:
+            self.net = XFeatModel(ablation_type="skip_default").to(self.dev)
+            self.og_loss = True
 
         self.batch_size = batch_size
         self.steps = n_steps
@@ -137,8 +142,9 @@ class Trainer():
         p1s, p2s, H1, H2 = None, None, None, None
         d = None
 
-        # Loss weights (can be tuned)
-        alpha, beta, gamma, delta = 1.0, 1.0, 1.0, 1.0
+        if not self.og_loss:
+            # Loss weights (can be tuned)
+            alpha, beta, gamma, delta = 1.0, 1.0, 1.0, 1.0
 
         if self.augmentor is not None:
             p1s, p2s, H1, H2 = make_batch(self.augmentor, difficulty)
@@ -205,8 +211,12 @@ class Trainer():
                 feats1, kpts1, hmap1 = self.net(p1)
                 feats2, kpts2, hmap2 = self.net(p2)
 
-                acc_coarse_0 = None
-                total_loss = 0.0
+                if self.og_loss:
+                    loss_items = []
+                else:
+                    acc_coarse_0 = None
+                    total_loss = 0.0
+
                 for b in range(len(positives_c)):
                     # Get positive correspondencies
                     pts1, pts2 = positives_c[b][:, :2], positives_c[b][:, 2:]
@@ -219,32 +229,66 @@ class Trainer():
                     r1 = hmap1[b, 0, pts1[:,1].long(), pts1[:,0].long()]
                     r2 = hmap2[b, 0, pts2[:,1].long(), pts2[:,0].long()]
 
-                    # Dual-softmax loss (Paper Eq. 3)
-                    l_ds, conf1, conf2 = dual_softmax_loss(m1, m2)
-                    # Reliability loss (Paper Eq. 4)
-                    l_rel = reliability_loss(r1, r2, conf1, conf2)
+                    if self.og_loss:
+                        coords1 = self.net.fine_matcher(torch.cat([m1, m2], dim=-1))
 
-                    # Fine loss (paper Eq. 5)
-                    l_fine = fine_loss(
-                        feats1[b], feats2[b], pts1, pts2, self.net.fine_matcher, stride=8
-                    )
+                        loss_ds, conf = dual_softmax_loss_og(m1, m2)
+                        loss_coords, acc_coords = coordinate_classification_loss_og(coords1, pts1, pts2, conf)
 
-                    # Keypoint loss (average both directions)
-                    l_kp1, acc1 = keypoint_loss(kpts1[b], p1[b])
-                    l_kp2, acc2 = keypoint_loss(kpts2[b], p2[b])
-                    l_kp = (l_kp1 + l_kp2) / 2
+                        loss_kp_pos1, acc_pos1 = alike_distill_loss_og(kpts1[b], p1[b])
+                        loss_kp_pos2, acc_pos2 = alike_distill_loss_og(kpts2[b], p2[b])
+                        loss_kp_pos = (loss_kp_pos1 + loss_kp_pos2)*2.0
+                        acc_pos = (acc_pos1 + acc_pos2)/2
 
-                    # Weighted sum
-                    loss = alpha * l_ds + beta * l_rel + gamma * l_fine + delta * l_kp
+                        loss_kp = keypoint_loss_og(r1, conf) + keypoint_loss_og(r2, conf)
 
-                    total_loss = total_loss + loss
+                        loss_items.append(loss_ds.unsqueeze(0))
+                        loss_items.append(loss_coords.unsqueeze(0))
+                        loss_items.append(loss_kp.unsqueeze(0))
+                        loss_items.append(loss_kp_pos.unsqueeze(0))
+
+                    else:
+                        # Dual-softmax loss (Paper Eq. 3)
+                        l_ds, conf1, conf2 = dual_softmax_loss(m1, m2)
+                        # Reliability loss (Paper Eq. 4)
+                        l_rel = reliability_loss(r1, r2, conf1, conf2)
+
+                        # Fine loss (paper Eq. 5)
+                        l_fine = fine_loss(
+                            feats1[b], feats2[b], pts1, pts2, self.net.fine_matcher, stride=8
+                        )
+
+                        # Keypoint loss (average both directions)
+                        l_kp1, acc1 = keypoint_loss(kpts1[b], p1[b])
+                        l_kp2, acc2 = keypoint_loss(kpts2[b], p2[b])
+                        l_kp = (l_kp1 + l_kp2) / 2
+
+                        # Weighted sum
+                        loss = alpha * l_ds + beta * l_rel + gamma * l_fine + delta * l_kp
+
+                        total_loss = total_loss + loss
 
                     # For the first batch, log coarse accuracy
                     if b == 0:
                         acc_coarse_0 = check_accuracy(m1, m2)
 
-                # Backward and optimize (once per batch)
-                total_loss.backward()
+                if self.og_loss:
+                    acc_coarse = check_accuracy(m1, m2)
+
+                    nb_coarse = len(m1)
+                    loss = torch.cat(loss_items, -1).mean()
+                    loss_coarse = loss_ds.item()
+                    loss_coord = loss_coords.item()
+                    loss_coord = loss_coords.item()
+                    loss_kp_pos = loss_kp_pos.item()
+                    loss_l1 = loss_kp.item()
+
+                    # Compute Backward Pass
+                    loss.backward()
+                else:
+                    # Backward and optimize (once per batch)
+                    total_loss.backward()
+                    
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.)
                 self.opt.step()
                 self.opt.zero_grad()
@@ -258,9 +302,14 @@ class Trainer():
                 if acc_coarse_0 is not None:
                     self.writer.add_scalar('Accuracy/coarse', acc_coarse_0, i)
 
-                pbar.set_description(
-                    f"Loss: {loss.item():.4f} ds: {l_ds.item():.4f} rel: {l_rel.item():.4f} fine: {l_fine.item():.4f} kp: {l_kp.item():.4f} acc_c: {acc_coarse_0:.3f}"
-                )
+                if self.og_loss:
+                    pbar.set_description(
+                        f"Loss: {loss.item():.4f} ds: {loss_ds.item():.4f} coords: {loss_coords.item():.4f} kp: {loss_kp.item():.4f} kp_pos: {loss_kp_pos:.4f} acc_c: {acc_coarse_0:.3f}"
+                    )
+                else:
+                    pbar.set_description(
+                        f"Loss: {loss.item():.4f} ds: {l_ds.item():.4f} rel: {l_rel.item():.4f} fine: {l_fine.item():.4f} kp: {l_kp.item():.4f} acc_c: {acc_coarse_0:.3f}"
+                    )
                 pbar.update(1)
 
         # Explicitly save the final model state after training
