@@ -12,7 +12,7 @@ In addition to the original XFeat experiments, this codebase includes re-impleme
   - [Setup and Installation](#setup-and-installation)
   - [Datasets](#datasets)
   - [Training \& Ablation Studies](#training--ablation-studies)
-    - [Ablation Architectures](#ablation-architectures)
+    - [Ablations](#ablations)
     - [Training Command](#training-command)
   - [Evaluation](#evaluation)
     - [MegaDepth-1500 \& ScanNet-1500](#megadepth-1500--scannet-1500)
@@ -67,14 +67,15 @@ python3 -m modules.datasets.download --aachen
 
 ## Training & Ablation Studies
 
-### Ablation Architectures
-To thoroughly evaluate the design choices of XFeat, we introduce the `--exp` flag during training, which controls the underlying architectural variant. The supported experiments are:
+### Ablations
+To thoroughly evaluate the design choices of XFeat, we introduce the `--exp` flag during training, which controls the underlying architectural and loss variant. The supported experiments are:
 
 - `skip_default`: Original architecture (1 skip connection to block 4).
 - `skip_none`: **Ablation 1** - Removes the single skip-connection entirely.
 - `skip_input`: **Ablation 2** - Adds skip-connections from the input directly to EACH block.
 - `skip_resnet`: **Ablation 3** - Adds ResNet-like residual skip-connections to each block.
 - `non_parallel_keypoints`: **Ablation 4** - Replaces the parallel keypoint detector with a sequential block that operates directly on the encoder feature map.
+- `loss`: **Ablation 5** - Uses the `skip_default` architecture with the original released code losses.
 
 ### Training Command
 You can train the base model or any of the ablations using the following command:
