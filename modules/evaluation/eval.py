@@ -40,6 +40,9 @@ def parse_args():
                         help='Evaluate the original XFeat implementation')
     args = parser.parse_args()
 
+    if args.exp == 'loss':
+        args.exp = 'skip_default' # loss ablation uses same arch as skip_default
+
     if args.data_root is None:
         if args.dataset == 'megadepth1500':
             args.data_root = 'datasets/Mega1500'
